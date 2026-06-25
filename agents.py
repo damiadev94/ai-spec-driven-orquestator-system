@@ -1,0 +1,441 @@
+"""
+agents.py — Clase base abstracta de agentes y Agente Crítico.
+
+Filosofía:
+- Todo agente recibe una TaskSpec, ejecuta su trabajo y devuelve ExecutionResult.
+- El CriticAgent es un paso intermedio obligatorio: evalúa la spec ANTES de
+  que el ejecutor la procese, detectando problemas lógicos, campos faltantes
+  o contradicciones internas.
+- Si el CriticAgent detecta ambigüedad irrecuperable, marca la spec como
+  BLOCKED y la devuelve al orquestador para consulta humana.
+- Ningún agente "adivina" datos críticos ausentes.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+from abc import ABC, abstractmethod
+from typing import Any
+
+from specs import (
+    ExecutionResult,
+    RiskAlert,
+    RiskLevel,
+    SpecStatus,
+    TaskSpec,
+)
+
+logger = logging.getLogger("sdd.agents")
+
+
+# ─────────────────────────────────────────────
+#  Clase base abstracta
+# ─────────────────────────────────────────────
+
+class BaseAgent(ABC):
+    """
+    Todo agente del sistema hereda de esta clase.
+    Expone un único punto de entrada: `run(spec)`.
+    El método `_execute` contiene la lógica específica del rol.
+    """
+
+    def __init__(self, agent_id: str, name: str):
+        self.agent_id = agent_id
+        self.name     = name
+
+    async def run(self, spec: TaskSpec) -> ExecutionResult:
+        """
+        Punto de entrada estándar. Loguea inicio/fin y delega a _execute.
+        Si _execute lanza una excepción no controlada, la transforma en
+        ExecutionResult con status=FAILED (nunca falla catastrófico silencioso).
+        """
+        logger.info(f"[{self.agent_id}] Iniciando etapa {spec.stage_id}: {spec.title}")
+        try:
+            result = await self._execute(spec)
+        except Exception as exc:
+            logger.error(f"[{self.agent_id}] Excepción no controlada: {exc}", exc_info=True)
+            result = ExecutionResult(
+                spec_id       = spec.spec_id,
+                stage_id      = spec.stage_id,
+                agent_id      = self.agent_id,
+                status        = SpecStatus.FAILED,
+                output        = {},
+                confidence    = 0.0,
+                error_message = f"Excepción no controlada: {exc}",
+            )
+        logger.info(
+            f"[{self.agent_id}] Etapa {spec.stage_id} finalizada → "
+            f"status={result.status} confidence={result.confidence:.2f}"
+        )
+        return result
+
+    @abstractmethod
+    async def _execute(self, spec: TaskSpec) -> ExecutionResult:
+        """Implementación específica del rol. Subclases deben sobreescribir."""
+        ...
+
+
+# ─────────────────────────────────────────────
+#  Reglas de crítica (lógica de negocio explícita)
+# ─────────────────────────────────────────────
+
+class CriticRules:
+    """
+    Contiene las reglas de evaluación crítica. Cada regla es un método
+    que recibe una TaskSpec y retorna una RiskAlert o None.
+
+    AGREGAR NUEVAS REGLAS: añadir un método `check_*` que siga la firma.
+    El CriticAgent las descubre automáticamente por convención de nombre.
+    """
+
+    @staticmethod
+    def check_empty_description(spec: TaskSpec) -> RiskAlert | None:
+        if not spec.description or len(spec.description.strip()) < 20:
+            return RiskAlert(
+                level=RiskLevel.HIGH,
+                field="description",
+                description=(
+                    "La descripción tiene menos de 20 caracteres. "
+                    "Sin una descripción clara el agente ejecutor no puede "
+                    "determinar el alcance de la tarea."
+                ),
+                requires_human_input=True,
+                suggested_question=(
+                    "¿Podés ampliar la descripción de la etapa "
+                    f"'{spec.title}'? ¿Qué debe producir exactamente?"
+                ),
+            )
+        return None
+
+    @staticmethod
+    def check_missing_inputs(spec: TaskSpec) -> RiskAlert | None:
+        if not spec.inputs:
+            return RiskAlert(
+                level=RiskLevel.HIGH,
+                field="inputs",
+                description=(
+                    "No se definieron inputs para la etapa. "
+                    "El ejecutor no sabe qué datos recibe."
+                ),
+                requires_human_input=True,
+                suggested_question=(
+                    f"¿Qué datos de entrada necesita la etapa '{spec.title}'? "
+                    "Indicá nombre y tipo (ej. user_id: int, config: dict)."
+                ),
+            )
+        return None
+
+    @staticmethod
+    def check_missing_outputs(spec: TaskSpec) -> RiskAlert | None:
+        if not spec.outputs:
+            return RiskAlert(
+                level=RiskLevel.MEDIUM,
+                field="outputs",
+                description=(
+                    "No se definieron outputs esperados. "
+                    "QA no podrá validar el resultado de esta etapa."
+                ),
+                requires_human_input=True,
+                suggested_question=(
+                    f"¿Qué debe entregar la etapa '{spec.title}'? "
+                    "Describí el formato y campos del output esperado."
+                ),
+            )
+        return None
+
+    @staticmethod
+    def check_no_requirements(spec: TaskSpec) -> RiskAlert | None:
+        if not spec.requirements:
+            return RiskAlert(
+                level=RiskLevel.MEDIUM,
+                field="requirements",
+                description=(
+                    "Sin requisitos EARS asociados, QA no tiene criterios "
+                    "objetivos para validar esta etapa."
+                ),
+                requires_human_input=False,
+                suggested_question=None,
+            )
+        return None
+
+    @staticmethod
+    def check_contradiction_inputs_outputs(spec: TaskSpec) -> RiskAlert | None:
+        """
+        Detecta contradicción de negocio: si el output declara un campo
+        que no aparece ni en los inputs ni en los constraints, es una
+        transformación de datos sin fuente definida.
+        """
+        input_keys      = set(spec.inputs.keys())
+        constraint_keys = set(spec.constraints)
+        output_keys     = set(spec.outputs.keys())
+
+        # Campos de output que no pueden trazarse a ningún input ni constraint
+        untraceable = output_keys - input_keys - constraint_keys
+        # Excluir campos genéricos que los agentes suelen generar (timestamps, IDs)
+        generated_fields = {"id", "created_at", "updated_at", "timestamp", "status"}
+        untraceable -= generated_fields
+
+        if untraceable:
+            return RiskAlert(
+                level=RiskLevel.HIGH,
+                field="outputs",
+                description=(
+                    f"Los campos de output {untraceable} no aparecen en los "
+                    "inputs ni en los constraints. ¿De dónde los obtiene el agente? "
+                    "Esto es un error lógico de negocio, no de código."
+                ),
+                requires_human_input=True,
+                suggested_question=(
+                    f"Los campos {untraceable} aparecen en el output esperado pero "
+                    "no tienen fuente definida en los inputs. "
+                    "¿De dónde debe obtenerlos el sistema?"
+                ),
+            )
+        return None
+
+    @staticmethod
+    def check_excessive_scope(spec: TaskSpec) -> RiskAlert | None:
+        """
+        Señal de que la etapa es demasiado grande: más de 8 requisitos
+        o descripción que mezcla verbos de naturaleza distinta
+        (diseñar + implementar + testear en la misma etapa).
+        """
+        mixed_verbs = {"diseñar", "implementar", "codificar", "testear",
+                       "desplegar", "validar", "crear", "migrar"}
+        desc_words  = set(spec.description.lower().split())
+        found_verbs = desc_words & mixed_verbs
+
+        if len(spec.requirements) > 8 or len(found_verbs) >= 3:
+            return RiskAlert(
+                level=RiskLevel.MEDIUM,
+                field="description",
+                description=(
+                    f"La etapa parece demasiado amplia: {len(spec.requirements)} "
+                    f"requisitos y verbos mixtos detectados: {found_verbs}. "
+                    "Considerá dividirla en sub-etapas (4a, 4b...)."
+                ),
+                requires_human_input=False,
+            )
+        return None
+
+    @staticmethod
+    def check_low_confidence_threshold(spec: TaskSpec) -> RiskAlert | None:
+        """
+        Si la confianza declarada por el agente generador es menor a 0.5,
+        hay un problema que el propio generador detectó pero no escaló.
+        """
+        if spec.confidence < 0.5:
+            return RiskAlert(
+                level=RiskLevel.HIGH,
+                field="confidence",
+                description=(
+                    f"El agente generador declaró confianza de {spec.confidence:.0%}. "
+                    "Esto indica que el propio agente identificó problemas "
+                    "que no pudo resolver internamente."
+                ),
+                requires_human_input=True,
+                suggested_question=(
+                    f"El agente que generó la etapa '{spec.title}' tiene baja "
+                    f"confianza ({spec.confidence:.0%}). "
+                    "¿Qué información adicional podés proveer para clarificarla?"
+                ),
+            )
+        return None
+
+
+# ─────────────────────────────────────────────
+#  Agente Crítico
+# ─────────────────────────────────────────────
+
+class CriticAgent(BaseAgent):
+    """
+    Evalúa críticamente una TaskSpec ANTES de que el ejecutor la procese.
+
+    Comportamiento:
+    - Ejecuta todas las reglas definidas en CriticRules.
+    - Si detecta alertas con requires_human_input=True → marca BLOCKED.
+    - Si detecta alertas de nivel MEDIUM o HIGH sin HITL → marca UNDER_REVIEW
+      pero permite continuar con confidence reducida.
+    - Si no detecta problemas → aprueba (APPROVED).
+    - NUNCA asume ni completa datos faltantes por su cuenta.
+    """
+
+    def __init__(self):
+        super().__init__(agent_id="AG-CRITIC", name="Agente Crítico")
+        # Descubrimiento automático de reglas por convención de nombre
+        self._rules = [
+            getattr(CriticRules, m)
+            for m in dir(CriticRules)
+            if m.startswith("check_") and callable(getattr(CriticRules, m))
+        ]
+
+    async def _execute(self, spec: TaskSpec) -> ExecutionResult:
+        # Simula trabajo asíncrono real (I/O, llamada a LLM, etc.)
+        await asyncio.sleep(0.05)
+
+        new_alerts: list[RiskAlert] = []
+        for rule in self._rules:
+            alert = rule(spec)
+            if alert is not None:
+                new_alerts.append(alert)
+                logger.warning(
+                    f"[{self.agent_id}] Regla '{rule.__name__}' disparó alerta "
+                    f"[{alert.level.upper()}]: {alert.description[:80]}..."
+                )
+
+        # Combinar con alertas previas (puede venir con alertas de iteraciones anteriores)
+        all_alerts = spec.risk_alerts + new_alerts
+
+        # Determinar status resultante
+        needs_human = any(a.requires_human_input for a in new_alerts)
+        has_high    = any(a.level in (RiskLevel.HIGH, RiskLevel.CRITICAL) for a in new_alerts)
+
+        if needs_human:
+            new_status  = SpecStatus.BLOCKED
+            confidence  = 0.0
+        elif has_high:
+            new_status  = SpecStatus.UNDER_REVIEW
+            confidence  = max(0.3, spec.confidence - 0.3)
+        elif new_alerts:
+            new_status  = SpecStatus.UNDER_REVIEW
+            confidence  = max(0.5, spec.confidence - 0.1)
+        else:
+            new_status  = SpecStatus.APPROVED
+            confidence  = spec.confidence
+
+        return ExecutionResult(
+            spec_id     = spec.spec_id,
+            stage_id    = spec.stage_id,
+            agent_id    = self.agent_id,
+            status      = new_status,
+            output      = {
+                "original_spec_id": str(spec.spec_id),
+                "alerts_found":     len(new_alerts),
+                "approved":         new_status == SpecStatus.APPROVED,
+            },
+            risk_alerts = all_alerts,
+            confidence  = confidence,
+            error_message = (
+                f"{len([a for a in new_alerts if a.requires_human_input])} "
+                "problema(s) requieren input humano."
+                if needs_human else None
+            ),
+        )
+
+
+# ─────────────────────────────────────────────
+#  Agente Ejecutor genérico (para demostración)
+# ─────────────────────────────────────────────
+
+class ExecutorAgent(BaseAgent):
+    """
+    Agente ejecutor de propósito general para demostración.
+    En un sistema real, cada rol tendría su propia subclase con
+    la lógica específica (llama a una API, genera código, etc.).
+
+    IMPORTANTE: Este agente NO se ejecuta si la spec no está APPROVED.
+    El orquestador es responsable de garantizar esa precondición.
+    """
+
+    def __init__(self, agent_id: str = "AG-EXEC", name: str = "Agente Ejecutor"):
+        super().__init__(agent_id=agent_id, name=name)
+
+    async def _execute(self, spec: TaskSpec) -> ExecutionResult:
+        if spec.status != SpecStatus.APPROVED:
+            # Defensa: si llega una spec no aprobada, rechaza sin ejecutar
+            return ExecutionResult(
+                spec_id       = spec.spec_id,
+                stage_id      = spec.stage_id,
+                agent_id      = self.agent_id,
+                status        = SpecStatus.FAILED,
+                output        = {},
+                confidence    = 0.0,
+                error_message = (
+                    f"Precondición violada: spec en estado '{spec.status}', "
+                    "solo se ejecutan specs APPROVED."
+                ),
+            )
+
+        # Simula trabajo real
+        await asyncio.sleep(0.1)
+
+        # Produce el output declarado en la spec
+        output = {k: f"<valor_generado_para_{k}>" for k in spec.outputs}
+        output["_meta"] = {
+            "executed_by": self.agent_id,
+            "stage":       spec.stage_id,
+            "requirements_covered": spec.requirements,
+        }
+
+        return ExecutionResult(
+            spec_id    = spec.spec_id,
+            stage_id   = spec.stage_id,
+            agent_id   = self.agent_id,
+            status     = SpecStatus.DONE,
+            output     = output,
+            confidence = 0.95,
+        )
+
+
+# ─────────────────────────────────────────────
+#  Agente QA
+# ─────────────────────────────────────────────
+
+class QAAgent(BaseAgent):
+    """
+    Valida el ExecutionResult contra los requisitos EARS de la spec original.
+    El checklist es la lista de IDs de requisitos — no se redefinen criterios nuevos.
+
+    Si un requisito no puede verificarse porque el campo correspondiente
+    falta en el output, emite RiskAlert y puede bloquear para input humano.
+    """
+
+    def __init__(self):
+        super().__init__(agent_id="AG-QA", name="Agente QA")
+
+    async def _execute(self, spec: TaskSpec) -> ExecutionResult:
+        await asyncio.sleep(0.05)
+
+        # En producción, aquí se verificaría contra el resultado real.
+        # Para la demo, simulamos la validación estructural.
+        result_from_executor = spec.outputs  # Usamos los outputs declarados como referencia
+
+        failed_reqs: list[str] = []
+        alerts:      list[RiskAlert] = []
+
+        for req_id in spec.requirements:
+            # Lógica de validación: chequea que el output declare cobertura del req
+            covered = any(
+                req_id in str(v)
+                for v in result_from_executor.values()
+            )
+            if not covered:
+                failed_reqs.append(req_id)
+
+        if failed_reqs:
+            alerts.append(RiskAlert(
+                level=RiskLevel.HIGH,
+                field="requirements",
+                description=(
+                    f"Requisitos no cubiertos en el output: {failed_reqs}. "
+                    "El ejecutor debe corregir antes de marcar la etapa como DONE."
+                ),
+                requires_human_input=False,
+            ))
+
+        status = SpecStatus.DONE if not failed_reqs else SpecStatus.FAILED
+
+        return ExecutionResult(
+            spec_id     = spec.spec_id,
+            stage_id    = spec.stage_id,
+            agent_id    = self.agent_id,
+            status      = status,
+            output      = {
+                "checked_requirements": spec.requirements,
+                "failed_requirements":  failed_reqs,
+                "passed":               not failed_reqs,
+            },
+            risk_alerts = alerts,
+            confidence  = 1.0 if not failed_reqs else 0.2,
+        )
