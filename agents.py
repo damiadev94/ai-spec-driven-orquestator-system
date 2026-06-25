@@ -111,6 +111,19 @@ class CriticRules:
     @staticmethod
     def check_missing_inputs(spec: TaskSpec) -> RiskAlert | None:
         if not spec.inputs:
+            # La etapa 1 puede no tener inputs de etapas anteriores —
+            # es válido si recibe datos directamente del usuario.
+            # Solo bloqueamos si NO es la primera etapa.
+            if spec.stage_id == "1":
+                return RiskAlert(
+                    level=RiskLevel.LOW,
+                    field="inputs",
+                    description=(
+                        "Etapa 1 sin inputs declarados. "
+                        "Se asume que recibe input directo del usuario."
+                    ),
+                    requires_human_input=False,
+                )
             return RiskAlert(
                 level=RiskLevel.HIGH,
                 field="inputs",

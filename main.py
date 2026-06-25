@@ -18,6 +18,9 @@ import sys
 from datetime import datetime
 from pathlib import Path
 
+from dotenv import load_dotenv
+load_dotenv()  # ← carga el .env antes de que os.environ la busque
+
 from generator import GeneratorAgent
 from orchestrator import PipelineOrchestrator
 from specs import SpecStatus

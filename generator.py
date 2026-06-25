@@ -62,9 +62,26 @@ SYSTEM_PROMPT = dedent("""
     - Cada etapa debe tener UNA sola responsabilidad. No mezcles "diseñar + implementar".
     - Los outputs de una etapa deben aparecer como inputs de la siguiente si hay dependencia.
     - Cada spec necesita al menos 1 requisito EARS en formato: "R<stage_id>.<n>: CUANDO <trigger>, el sistema DEBE <comportamiento>"
-    - Si una etapa genera datos que no vienen de ningún input, declararlos en "constraints".
     - La descripción debe tener al menos 50 caracteres. Sin vaguedades.
     - confidence entre 0.7 y 1.0 si la spec está completa. Menos si hay ambigüedad.
+
+    REGLA CRÍTICA — constraints:
+    Todo campo de "outputs" que el agente PRODUCE INTERNAMENTE (no lo recibe de inputs)
+    DEBE aparecer también en "constraints". Sin excepción.
+    Ejemplos de campos que van en constraints:
+      - Una conexión a base de datos que el agente abre: "db_connection"
+      - Un schema que el agente diseña desde cero: "schema_definition"
+      - Un resultado de clasificación que el agente calcula: "classified_data"
+      - Un status de operación que el agente genera: "insert_status", "operation_result"
+      - Un ID autogenerado: "record_id", "upload_id"
+      - Cualquier objeto que el agente construye sin recibirlo como input
+
+    REGLA CRÍTICA — etapa 1 sin inputs previos:
+    La primera etapa del pipeline NO tiene inputs de etapas anteriores.
+    Sus inputs son los datos que el USUARIO provee al sistema.
+    Ejemplo: si el sistema recibe texto o URLs del usuario, la etapa 1 tiene:
+      inputs: {"user_input": "str", "input_type": "str"}
+    Nunca dejes inputs vacío en la etapa 1 — siempre hay algo que el usuario provee.
 
     FORMATO DE RESPUESTA:
     Respondé ÚNICAMENTE con un objeto JSON válido, sin texto antes ni después, sin markdown.
