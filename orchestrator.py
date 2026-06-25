@@ -157,6 +157,8 @@ class PipelineOrchestrator:
                 spec.status = SpecStatus.APPROVED
                 exec_result = await self.executor.run(spec)
                 self.state.update_result(exec_result)
+                # Guardar el output del writer antes de que QA lo sobreescriba
+                self.state.spec_docs[spec.stage_id] = exec_result.output
 
                 # 4. QA
                 qa_result = await self._run_qa(spec, exec_result)
@@ -304,12 +306,29 @@ class PipelineOrchestrator:
             spec.confidence = max(spec.confidence, 0.7)
 
         elif field == "outputs":
+            # Dos casos posibles:
+            # a) El usuario redefine outputs con formato "campo: tipo, campo2: tipo2"
+            # b) El usuario explica la FUENTE de los outputs existentes en texto libre
+            #    En ese caso, marcamos los output keys como constraints para que
+            #    check_contradiction los encuentre como campos "trazables".
             pairs = [p.strip() for p in response.split(",")]
+            parsed_any = False
             for pair in pairs:
                 if ":" in pair:
                     k, v = pair.split(":", 1)
-                    spec.outputs[k.strip()] = v.strip()
-            spec.confidence = max(spec.confidence, 0.7)
+                    k = k.strip()
+                    if k not in spec.outputs:   # campo nuevo
+                        spec.outputs[k] = v.strip()
+                        parsed_any = True
+
+            if not parsed_any:
+                # Texto libre → registrar output keys como satisfechos
+                for key in spec.outputs:
+                    if key not in spec.constraints:
+                        spec.constraints.append(key)
+                spec.description += f"\n[Fuente de outputs]: {response}"
+
+            spec.confidence = max(spec.confidence, 0.75)
 
         elif field == "confidence":
             # El usuario proveyó más contexto → aumentar confianza

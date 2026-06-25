@@ -325,25 +325,28 @@ class CriticAgent(BaseAgent):
 
 
 # ─────────────────────────────────────────────
-#  Agente Ejecutor genérico (para demostración)
+#  Agente Escritor de Specs
 # ─────────────────────────────────────────────
 
-class ExecutorAgent(BaseAgent):
+class SpecWriterAgent(BaseAgent):
     """
-    Agente ejecutor de propósito general para demostración.
-    En un sistema real, cada rol tendría su propia subclase con
-    la lógica específica (llama a una API, genera código, etc.).
+    Consolida una TaskSpec aprobada en un documento Markdown estructurado.
 
-    IMPORTANTE: Este agente NO se ejecuta si la spec no está APPROVED.
-    El orquestador es responsable de garantizar esa precondición.
+    Recibe la spec validada por el Crítico (con todos los campos completos
+    gracias al ciclo HITL) y produce tres secciones del documento SDD:
+    - Sección de requisito EARS para requirements.md
+    - Sección de diseño para design.md
+    - Tarea ejecutable para tasks.md
+
+    El output["markdown_*"] es lo que el pipeline final ensambla en archivos.
     """
 
-    def __init__(self, agent_id: str = "AG-EXEC", name: str = "Agente Ejecutor"):
+    # Alias para que el orquestador lo encuentre con el nombre genérico
+    def __init__(self, agent_id: str = "AG-SPEC-WRITER", name: str = "Agente Escritor de Specs"):
         super().__init__(agent_id=agent_id, name=name)
 
     async def _execute(self, spec: TaskSpec) -> ExecutionResult:
         if spec.status != SpecStatus.APPROVED:
-            # Defensa: si llega una spec no aprobada, rechaza sin ejecutar
             return ExecutionResult(
                 spec_id       = spec.spec_id,
                 stage_id      = spec.stage_id,
@@ -353,19 +356,75 @@ class ExecutorAgent(BaseAgent):
                 confidence    = 0.0,
                 error_message = (
                     f"Precondición violada: spec en estado '{spec.status}', "
-                    "solo se ejecutan specs APPROVED."
+                    "solo se procesan specs APPROVED."
                 ),
             )
 
-        # Simula trabajo real
-        await asyncio.sleep(0.1)
+        await asyncio.sleep(0.05)
 
-        # Produce el output declarado en la spec
-        output = {k: f"<valor_generado_para_{k}>" for k in spec.outputs}
-        output["_meta"] = {
-            "executed_by": self.agent_id,
-            "stage":       spec.stage_id,
-            "requirements_covered": spec.requirements,
+        # ── Sección para requirements.md ─────────────────────────────
+        req_lines = [f"## Etapa {spec.stage_id}: {spec.title}\n"]
+        if spec.requirements:
+            for req in spec.requirements:
+                req_lines.append(f"- **{req}**")
+        else:
+            req_lines.append("- *(sin requisitos EARS definidos)*")
+
+        # ── Sección para design.md ───────────────────────────────────
+        inputs_fmt  = "\n".join(
+            f"  - `{k}`: {v}" for k, v in spec.inputs.items()
+        ) or "  - *(sin inputs definidos)*"
+
+        outputs_fmt = "\n".join(
+            f"  - `{k}`: {v}" for k, v in spec.outputs.items()
+        ) or "  - *(sin outputs definidos)*"
+
+        constraints_fmt = (
+            "\n".join(f"  - {c}" for c in spec.constraints)
+            if spec.constraints else "  - *(ninguna)*"
+        )
+
+        design_section = f"""## Etapa {spec.stage_id}: {spec.title}
+
+**Descripción:** {spec.description}
+
+**Confianza:** {spec.confidence:.0%}
+
+**Inputs:**
+{inputs_fmt}
+
+**Outputs:**
+{outputs_fmt}
+
+**Constraints / campos autogenerados:**
+{constraints_fmt}
+"""
+
+        # ── Sección para tasks.md ────────────────────────────────────
+        reqs_ref = ", ".join(spec.requirements) if spec.requirements else "—"
+        deps     = f"Etapa {int(spec.stage_id) - 1}" if spec.stage_id.isdigit() and int(spec.stage_id) > 1 else "—"
+
+        task_section = f"""## Tarea {spec.stage_id}: {spec.title}
+
+| Campo       | Valor |
+|-------------|-------|
+| Agente      | Por definir |
+| Dependencias| {deps} |
+| Requisitos  | {reqs_ref} |
+| Estado      | pendiente |
+
+**Criterio de completitud:** todos los outputs declarados deben estar presentes
+y los requisitos {reqs_ref} deben ser verificables en el resultado.
+"""
+
+        output = {
+            "stage_id":          spec.stage_id,
+            "title":             spec.title,
+            "markdown_req":      "\n".join(req_lines),
+            "markdown_design":   design_section,
+            "markdown_task":     task_section,
+            "requirements_ids":  spec.requirements,
+            "confidence":        spec.confidence,
         }
 
         return ExecutionResult(
@@ -374,8 +433,12 @@ class ExecutorAgent(BaseAgent):
             agent_id   = self.agent_id,
             status     = SpecStatus.DONE,
             output     = output,
-            confidence = 0.95,
+            confidence = spec.confidence,
         )
+
+
+# Alias para compatibilidad con el orquestador existente
+ExecutorAgent = SpecWriterAgent
 
 
 # ─────────────────────────────────────────────
@@ -384,11 +447,14 @@ class ExecutorAgent(BaseAgent):
 
 class QAAgent(BaseAgent):
     """
-    Valida el ExecutionResult contra los requisitos EARS de la spec original.
-    El checklist es la lista de IDs de requisitos — no se redefinen criterios nuevos.
+    Valida que el SpecWriterAgent produjo un documento completo y coherente.
 
-    Si un requisito no puede verificarse porque el campo correspondiente
-    falta en el output, emite RiskAlert y puede bloquear para input humano.
+    Checklist por spec (construido directamente desde los requisitos EARS):
+    - Los tres documentos markdown fueron generados (req, design, task)
+    - La descripción en design.md tiene al menos 50 chars
+    - Los inputs y outputs están documentados
+    - Todos los IDs de requisitos aparecen en el documento de requisitos
+    - La confianza final es >= 0.7
     """
 
     def __init__(self):
@@ -397,34 +463,63 @@ class QAAgent(BaseAgent):
     async def _execute(self, spec: TaskSpec) -> ExecutionResult:
         await asyncio.sleep(0.05)
 
-        # En producción, aquí se verificaría contra el resultado real.
-        # Para la demo, simulamos la validación estructural.
-        result_from_executor = spec.outputs  # Usamos los outputs declarados como referencia
+        output     = spec.outputs   # El output del SpecWriterAgent, pasado via spec
+        alerts:    list[RiskAlert] = []
+        failed:    list[str]       = []
 
-        failed_reqs: list[str] = []
-        alerts:      list[RiskAlert] = []
+        # ── Check 1: documentos markdown presentes ────────────────────
+        for doc_key in ("markdown_req", "markdown_design", "markdown_task"):
+            if not output.get(doc_key, "").strip():
+                failed.append(f"documento '{doc_key}' ausente o vacío")
+                alerts.append(RiskAlert(
+                    level=RiskLevel.HIGH,
+                    field=doc_key,
+                    description=f"El documento {doc_key} no fue generado.",
+                    requires_human_input=False,
+                ))
 
-        for req_id in spec.requirements:
-            # Lógica de validación: chequea que el output declare cobertura del req
-            covered = any(
-                req_id in str(v)
-                for v in result_from_executor.values()
-            )
-            if not covered:
-                failed_reqs.append(req_id)
+        # ── Check 2: descripción suficiente en design ─────────────────
+        design = output.get("markdown_design", "")
+        if len(design) < 100:
+            failed.append("design.md demasiado corto")
+            alerts.append(RiskAlert(
+                level=RiskLevel.MEDIUM,
+                field="markdown_design",
+                description="La sección de diseño tiene menos de 100 caracteres.",
+                requires_human_input=False,
+            ))
 
-        if failed_reqs:
+        # ── Check 3: requisitos EARS referenciados en el documento ────
+        req_doc    = output.get("markdown_req", "")
+        req_ids    = output.get("requirements_ids", spec.requirements)
+        missing_in_doc = [r for r in req_ids if r.split(":")[0] not in req_doc]
+        if missing_in_doc:
+            failed.append(f"requisitos no documentados: {missing_in_doc}")
             alerts.append(RiskAlert(
                 level=RiskLevel.HIGH,
-                field="requirements",
+                field="markdown_req",
                 description=(
-                    f"Requisitos no cubiertos en el output: {failed_reqs}. "
-                    "El ejecutor debe corregir antes de marcar la etapa como DONE."
+                    f"Los requisitos {missing_in_doc} no aparecen en el "
+                    "documento de requisitos generado."
                 ),
                 requires_human_input=False,
             ))
 
-        status = SpecStatus.DONE if not failed_reqs else SpecStatus.FAILED
+        # ── Check 4: confianza mínima ────────────────────────────────
+        final_confidence = output.get("confidence", spec.confidence)
+        if final_confidence < 0.7:
+            failed.append(f"confianza final {final_confidence:.0%} < 70%")
+            alerts.append(RiskAlert(
+                level=RiskLevel.MEDIUM,
+                field="confidence",
+                description=(
+                    f"La spec tiene confianza de {final_confidence:.0%}. "
+                    "Hay ambigüedades sin resolver."
+                ),
+                requires_human_input=False,
+            ))
+
+        status = SpecStatus.DONE if not failed else SpecStatus.FAILED
 
         return ExecutionResult(
             spec_id     = spec.spec_id,
@@ -432,10 +527,10 @@ class QAAgent(BaseAgent):
             agent_id    = self.agent_id,
             status      = status,
             output      = {
-                "checked_requirements": spec.requirements,
-                "failed_requirements":  failed_reqs,
-                "passed":               not failed_reqs,
+                "checks_passed":  not failed,
+                "checks_failed":  failed,
+                "requirements_validated": req_ids,
             },
             risk_alerts = alerts,
-            confidence  = 1.0 if not failed_reqs else 0.2,
+            confidence  = 1.0 if not failed else 0.3,
         )

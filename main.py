@@ -1,29 +1,26 @@
 """
-main.py — Script principal demostrativo del sistema SDD Multi-Agente.
+main.py — Entry point del sistema SDD Multi-Agente.
 
-Escenario simulado:
-  - Etapa 1: Spec AMBIGUA → el sistema detecta los problemas, se bloquea,
-    pregunta al usuario, recibe respuestas y reintenta con éxito.
-  - Etapa 2: Spec COMPLETA → flujo limpio sin interrupciones.
-  - Etapa 3: Spec con CONTRADICCIÓN LÓGICA → el Agente Crítico detecta
-    un error de negocio (campo de output sin fuente), bloquea y pide aclaración.
-
-Ejecutar con:
-    python main.py
+Flujo completo:
+    1. Escribís tu idea en texto libre
+    2. AG-GENERATOR llama a OpenAI → produce TaskSpecs
+    3. Confirmás las specs generadas
+    4. Por cada spec: AG-CRITIC → HITL → AG-SPEC-WRITER → AG-QA
+    5. Se ensamblan los tres documentos SDD en /output/
 """
 
 from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import sys
+from datetime import datetime
+from pathlib import Path
 
+from generator import GeneratorAgent
 from orchestrator import PipelineOrchestrator
-from specs import SpecStatus, TaskSpec
-
-# ─────────────────────────────────────────────
-#  Configuración de logging
-# ─────────────────────────────────────────────
+from specs import SpecStatus
 
 logging.basicConfig(
     level=logging.INFO,
@@ -31,142 +28,221 @@ logging.basicConfig(
     datefmt="%H:%M:%S",
     stream=sys.stdout,
 )
-# Silenciar logs de bajo nivel de asyncio
 logging.getLogger("asyncio").setLevel(logging.WARNING)
+logging.getLogger("httpx").setLevel(logging.WARNING)
 
 
 # ─────────────────────────────────────────────
-#  Specs de demostración
+#  Helpers de terminal
 # ─────────────────────────────────────────────
 
-def build_demo_specs() -> list[TaskSpec]:
+async def get_idea() -> str:
+    print("\n" + "═" * 60)
+    print("  SDD Multi-Agente — De idea a especificación completa")
+    print("═" * 60)
+    print(
+        "\nDescribí tu proyecto en texto libre."
+        "\nCuanto más detalle, mejor serán las specs generadas."
+        "\nTerminá con una línea vacía (Enter dos veces).\n"
+    )
+    loop = asyncio.get_event_loop()
+
+    def read_multiline() -> str:
+        lines = []
+        print("> ", end="", flush=True)
+        while True:
+            line = input()
+            if line == "":
+                break
+            lines.append(line)
+            print("> ", end="", flush=True)
+        return "\n".join(lines)
+
+    return await loop.run_in_executor(None, read_multiline)
+
+
+async def preview_and_confirm(specs) -> bool:
+    print(f"\n{'─' * 60}")
+    print(f"  {len(specs)} etapas generadas:")
+    print(f"{'─' * 60}")
+    for spec in specs:
+        print(f"\n  [{spec.stage_id}] {spec.title}")
+        print(f"       {spec.description[:90]}{'...' if len(spec.description) > 90 else ''}")
+        print(f"       Inputs  → {list(spec.inputs.keys()) or '—'}")
+        print(f"       Outputs → {list(spec.outputs.keys()) or '—'}")
+        print(f"       Confianza inicial: {spec.confidence:.0%}")
+    print(f"\n{'─' * 60}")
+    loop = asyncio.get_event_loop()
+    resp = await loop.run_in_executor(
+        None, lambda: input("\n¿Ejecutar el pipeline con estas specs? [s/n]: ")
+    )
+    return resp.strip().lower() in ("s", "si", "sí", "y", "yes", "")
+
+
+# ─────────────────────────────────────────────
+#  Ensamblado de documentos SDD
+# ─────────────────────────────────────────────
+
+def assemble_sdd_docs(
+    idea: str,
+    final_state,
+    output_dir: Path,
+) -> dict[str, Path]:
     """
-    Construye tres specs de distintos niveles de completitud
-    para demostrar los tres escenarios del sistema.
+    Toma los outputs del SpecWriterAgent de cada etapa completada
+    y los ensambla en los tres archivos canónicos del SDD.
     """
+    output_dir.mkdir(parents=True, exist_ok=True)
+    timestamp = datetime.utcnow().strftime("%Y-%m-%d %H:%M UTC")
 
-    # ── Etapa 1: AMBIGUA (falta descripción e inputs) ──────────────────────
-    spec_ambigua = TaskSpec(
-        stage_id     = "1",
-        title        = "Ingesta de datos del usuario",
-        description  = "Procesar datos.",   # ← demasiado corta (< 20 chars)
-        inputs       = {},                  # ← sin inputs definidos
-        outputs      = {
-            "user_record": "dict",
-            "validation_status": "bool",
-        },
-        requirements = ["R1.1", "R1.2"],
-        constraints  = [],
-        confidence   = 0.9,
+    header = f"""# {idea.split(chr(10))[0][:80]}
+
+> Generado por SDD Multi-Agente · {timestamp}
+
+---
+
+"""
+
+    req_sections     = []
+    design_sections  = []
+    task_sections    = []
+
+    # Iterar en orden de stage_id
+    # Leer de spec_docs (output del writer) en lugar de results (sobreescrito por QA)
+    sorted_stages = sorted(final_state.spec_docs.keys())
+
+    for stage_id in sorted_stages:
+        out = final_state.spec_docs[stage_id]
+        if "markdown_req" in out:
+            req_sections.append(out["markdown_req"])
+        if "markdown_design" in out:
+            design_sections.append(out["markdown_design"])
+        if "markdown_task" in out:
+            task_sections.append(out["markdown_task"])
+
+    # ── requirements.md ──────────────────────────────────────────────
+    req_path = output_dir / "requirements.md"
+    req_path.write_text(
+        header
+        + "# Requisitos (EARS)\n\n"
+        + "\n\n".join(req_sections)
+        + "\n",
+        encoding="utf-8"
     )
 
-    # ── Etapa 2: COMPLETA (flujo limpio) ───────────────────────────────────
-    spec_completa = TaskSpec(
-        stage_id     = "2",
-        title        = "Generación de reporte PDF",
-        description  = (
-            "Tomar el user_record validado de la etapa anterior y generar "
-            "un reporte PDF con los campos nombre, email y fecha de registro. "
-            "El reporte debe estar firmado digitalmente."
-        ),
-        inputs       = {
-            "user_record":       "dict",
-            "template_path":     "str",
-            "signing_key_path":  "str",
-        },
-        outputs      = {
-            "pdf_path":   "str",
-            "signed":     "bool",
-            "created_at": "datetime",
-        },
-        requirements = ["R2.1", "R2.2", "R2.3"],
-        constraints  = ["signed", "created_at"],
-        confidence   = 0.95,
+    # ── design.md ────────────────────────────────────────────────────
+    design_path = output_dir / "design.md"
+    design_path.write_text(
+        header
+        + "# Diseño del Sistema\n\n"
+        + "\n\n---\n\n".join(design_sections)
+        + "\n",
+        encoding="utf-8"
     )
 
-    # ── Etapa 3: CONTRADICCIÓN LÓGICA (output sin fuente) ──────────────────
-    # El output declara "credit_score" pero ningún input lo provee.
-    # Esto es un error de lógica de negocio: ¿de dónde sale ese dato?
-    spec_contradiccion = TaskSpec(
-        stage_id     = "3",
-        title        = "Evaluación crediticia",
-        description  = (
-            "Evaluar la elegibilidad del usuario para un préstamo basándose "
-            "en su historial de pagos y nivel de ingresos declarados. "
-            "Producir un score crediticio y una recomendación de aprobación."
-        ),
-        inputs       = {
-            "user_id":   "int",
-            "loan_amount": "float",
-        },
-        outputs      = {
-            "credit_score":      "float",   # ← sin fuente en inputs
-            "approved":          "bool",
-            "rejection_reason":  "str",
-        },
-        requirements = ["R3.1", "R3.2"],
-        constraints  = [],
-        confidence   = 0.85,
+    # ── tasks.md ─────────────────────────────────────────────────────
+    tasks_path = output_dir / "tasks.md"
+    tasks_path.write_text(
+        header
+        + "# Tareas de Implementación\n\n"
+        + "\n\n---\n\n".join(task_sections)
+        + "\n",
+        encoding="utf-8"
     )
 
-    return [spec_ambigua, spec_completa, spec_contradiccion]
+    return {
+        "requirements": req_path,
+        "design":       design_path,
+        "tasks":        tasks_path,
+    }
 
 
 # ─────────────────────────────────────────────
-#  Punto de entrada
+#  Main
 # ─────────────────────────────────────────────
 
 async def main() -> None:
-    print("\n" + "═" * 60)
-    print("  SDD Multi-Agente — Sistema de Spec-Driven con HITL")
-    print("═" * 60)
-    print(
-        "\nEste sistema ejecutará 3 etapas:\n"
-        "  1. Spec ambigua      → te pedirá aclaraciones\n"
-        "  2. Spec completa     → flujo limpio sin interrupciones\n"
-        "  3. Contradicción lógica → detecta error de negocio, te consulta\n"
-    )
+    # ── 1. API key ────────────────────────────────────────────────────
+    api_key = os.environ.get("OPENAI_API_KEY")
+    if not api_key:
+        print("\n❌  Falta OPENAI_API_KEY.")
+        print("    export OPENAI_API_KEY=sk-...\n")
+        sys.exit(1)
 
-    # Contexto del proyecto (steering): decisiones que aplican a todo el pipeline
-    project_context = {
-        "stack":        "Python 3.12 + FastAPI + PostgreSQL",
-        "output_lang":  "es",
-        "env":          "staging",
-        "max_retries":  3,
-        "author":       "pipeline-demo",
-    }
+    # ── 2. Idea ───────────────────────────────────────────────────────
+    idea = await get_idea()
+    if not idea.strip():
+        print("\n❌  Sin idea. Saliendo.")
+        sys.exit(0)
 
-    orchestrator = PipelineOrchestrator(project_context=project_context)
-    specs        = build_demo_specs()
+    # ── 3. Generar specs ──────────────────────────────────────────────
+    print("\n⏳  Generando specs con OpenAI...")
+    generator = GeneratorAgent(api_key=api_key)
+    specs = await generator.generate(idea)
 
+    if not specs:
+        print("\n❌  No se pudieron generar specs válidas. Revisá los logs.")
+        sys.exit(1)
+
+    # ── 4. Preview ────────────────────────────────────────────────────
+    confirmed = await preview_and_confirm(specs)
+    if not confirmed:
+        print("\nCancelado.")
+        sys.exit(0)
+
+    # ── 5. Pipeline ───────────────────────────────────────────────────
+    print(f"\n{'═' * 60}")
+    print("  Iniciando pipeline de especificación...")
+    print(f"{'═' * 60}\n")
+
+    orchestrator = PipelineOrchestrator({"idea_original": idea})
     final_state  = await orchestrator.run_pipeline(specs)
 
-    # ── Resumen final ─────────────────────────────────────────────────────
-    print("\n" + "═" * 60)
-    print("  RESUMEN FINAL DEL PIPELINE")
-    print("═" * 60)
+    # ── 6. Ensamblar documentos ───────────────────────────────────────
+    done_count = sum(
+        1 for r in final_state.results.values()
+        if r.status == SpecStatus.DONE
+    )
 
-    for stage_id, result in final_state.results.items():
-        icon = "✅" if result.status == SpecStatus.DONE else (
-               "🔴" if result.status == SpecStatus.FAILED else "⚠️")
-        print(
-            f"  {icon}  Etapa {stage_id:5s} │ "
-            f"status={result.status:<15s} │ "
-            f"confianza={result.confidence:.0%}"
-        )
+    if done_count == 0:
+        print("\n⚠️  Ninguna etapa completó. No se generaron documentos.")
+        sys.exit(1)
+
+    project_slug = idea.split("\n")[0][:40].strip().replace(" ", "_").lower()
+    output_dir   = Path("output") / project_slug
+    docs         = assemble_sdd_docs(idea, final_state, output_dir)
+
+    # ── 7. Resumen ────────────────────────────────────────────────────
+    total = len(specs)
+    print(f"\n{'═' * 60}")
+    print(f"  RESULTADO: {done_count}/{total} etapas especificadas")
+    print(f"{'═' * 60}")
+
+    for stage_id, result in sorted(final_state.results.items()):
+        icon = "✅" if result.status == SpecStatus.DONE else "🔴"
+        print(f"  {icon}  Etapa {stage_id}")
         if result.error_message:
-            print(f"          └─ ⚠️  {result.error_message}")
+            print(f"          └─ {result.error_message}")
 
-    blocked = final_state.is_blocked
-    print(f"\n  Estado global: {'🔴 BLOQUEADO' if blocked else '🟢 Completado'}")
-    if final_state.pending_human:
-        print(f"  Preguntas pendientes sin respuesta: {len(final_state.pending_human)}")
-    print("═" * 60 + "\n")
+    if done_count > 0:
+        print(f"\n  📄 Documentos generados en {output_dir}/")
+        for name, path in docs.items():
+            size = path.stat().st_size
+            print(f"     {path.name:<25} {size:>5} bytes")
+
+    if final_state.is_blocked:
+        print(
+            f"\n  ⚠️  El pipeline quedó bloqueado en la etapa "
+            f"'{final_state.current_stage}'. "
+            "Podés relanzarlo con una descripción más detallada."
+        )
+
+    print(f"{'═' * 60}\n")
 
 
 if __name__ == "__main__":
     try:
         asyncio.run(main())
     except KeyboardInterrupt:
-        print("\n\n⚠️  Pipeline interrumpido por el usuario (Ctrl+C).")
+        print("\n\n⚠️  Interrumpido (Ctrl+C).")
         sys.exit(0)

@@ -184,6 +184,7 @@ class PipelineState(BaseModel):
     project_context: dict[str, Any]     = Field(default_factory=dict)
     specs:           dict[str, TaskSpec] = Field(default_factory=dict)   # stage_id → spec
     results:         dict[str, ExecutionResult] = Field(default_factory=dict)
+    spec_docs:       dict[str, dict]            = Field(default_factory=dict)   # stage_id → output del writer
     messages:        list[AgentMessage] = Field(default_factory=list)
     pending_human:   list[RiskAlert]    = Field(default_factory=list)
     current_stage:   str | None         = None
